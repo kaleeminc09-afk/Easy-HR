@@ -16,6 +16,16 @@
 // held row but still write the billing_events proof row. The ONE
 // exception is checkout.session.completed: a real Stripe checkout
 // supersedes the manual hold, and its upsert clears manual_hold.
+//
+// BILLING PERIODS (Stripe API 2025-03-31.basil): `current_period_start`
+// and `current_period_end` were REMOVED from the Subscription object
+// and moved onto each subscription item (`items.data[].current_period_*`).
+// This account and webhook endpoint run a post-Basil API version, so
+// the top-level fields arrive undefined and the old read stored NULL —
+// which is why a canceled subscription locked immediately (the billing
+// gate's canceled branch is `now() < current_period_end`). The row
+// builder below reads the first item's period and falls back to the
+// top-level fields for older API versions.
 
 import { priceIdToPlan, stripeTsToIso, PLAN_LIMITS } from "./verify.ts";
 
@@ -29,7 +39,7 @@ export interface StripeSubLike {
   current_period_end?: number | null;
   cancel_at_period_end?: boolean | null;
   metadata?: Record<string, string> | null;
-  items?: { data?: Array<{ price?: { id?: string | null } | null }> | null } | null;
+  items?: { data?: Array<{ price?: { id?: string | null } | null; current_period_start?: number | null; current_period_end?: number | null }> | null } | null;
 }
 
 export interface Db {
@@ -98,6 +108,14 @@ async function notifyOwner(
   }
 }
 
+// Basil: the billing period lives on the first subscription item.
+// Returns null when there are no items (then the caller falls back
+// to the top-level fields, for older API versions).
+function firstItem(sub: StripeSubLike): { current_period_start?: number | null; current_period_end?: number | null } | null {
+  const data = sub?.items?.data;
+  return Array.isArray(data) && data.length > 0 ? data[0] : null;
+}
+
 export function subscriptionRowFromStripe(
   sub: StripeSubLike,
   businessId: string,
@@ -106,6 +124,7 @@ export function subscriptionRowFromStripe(
 ): Record<string, unknown> {
   const priceId = sub?.items?.data?.[0]?.price?.id ?? null;
   const plan = priceIdToPlan(priceId, priceIds) || "starter";
+  const item = firstItem(sub);
   return {
     business_id: businessId,
     owner_id: ownerId,
@@ -116,8 +135,8 @@ export function subscriptionRowFromStripe(
     stripe_subscription_id: sub.id,
     trial_start: stripeTsToIso(sub.trial_start),
     trial_end: stripeTsToIso(sub.trial_end),
-    current_period_start: stripeTsToIso(sub.current_period_start),
-    current_period_end: stripeTsToIso(sub.current_period_end),
+    current_period_start: stripeTsToIso(item?.current_period_start ?? sub.current_period_start),
+    current_period_end: stripeTsToIso(item?.current_period_end ?? sub.current_period_end),
     cancel_at_period_end: !!sub.cancel_at_period_end,
     manual_hold: false,
     updated_at: new Date().toISOString(),

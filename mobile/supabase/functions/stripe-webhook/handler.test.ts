@@ -100,6 +100,60 @@ describe("subscriptionRowFromStripe", () => {
   });
 });
 
+// Billing periods moved to the subscription item in Stripe API
+// 2025-03-31.basil. The Nov 26 trial re-test proved the old read:
+// the row came back with trial dates populated but period dates
+// NULL, and the business locked the moment it canceled.
+describe("billing periods (Stripe Basil)", () => {
+  test("reads period dates from the subscription item, top-level absent", () => {
+    const row = subscriptionRowFromStripe(
+      sampleSub({
+        current_period_start: undefined,
+        current_period_end: undefined,
+        items: { data: [{ price: { id: PRICE_IDS.growth }, current_period_start: Math.floor(NOW / 1000), current_period_end: Math.floor((NOW + 30 * DAY) / 1000) }] },
+      }),
+      "biz_1",
+      "owner_1",
+      PRICE_IDS,
+    );
+    expect(row.current_period_start).toBe(new Date(NOW).toISOString());
+    expect(row.current_period_end).toBe(new Date(NOW + 30 * DAY).toISOString());
+  });
+
+  test("falls back to top-level period dates when items carry none", () => {
+    const row = subscriptionRowFromStripe(sampleSub(), "biz_1", "owner_1", PRICE_IDS);
+    expect(row.current_period_start).toBe(new Date(NOW).toISOString());
+    expect(row.current_period_end).toBe(new Date(NOW + 30 * DAY).toISOString());
+  });
+
+  test("a canceled subscription keeps its future period end (Nov 26 lock-bug regression)", () => {
+    const row = subscriptionRowFromStripe(
+      sampleSub({
+        status: "canceled",
+        current_period_start: undefined,
+        current_period_end: undefined,
+        items: { data: [{ price: { id: PRICE_IDS.growth }, current_period_start: Math.floor(NOW / 1000), current_period_end: Math.floor((NOW + 10 * DAY) / 1000) }] },
+      }),
+      "biz_1",
+      "owner_1",
+      PRICE_IDS,
+    );
+    expect(row.status).toBe("canceled");
+    expect(row.current_period_end).toBe(new Date(NOW + 10 * DAY).toISOString());
+  });
+
+  test("no period dates anywhere stores null, never throws", () => {
+    const row = subscriptionRowFromStripe(
+      sampleSub({ current_period_start: undefined, current_period_end: undefined, items: { data: [{ price: { id: PRICE_IDS.growth } }] } }),
+      "biz_1",
+      "owner_1",
+      PRICE_IDS,
+    );
+    expect(row.current_period_start).toBeNull();
+    expect(row.current_period_end).toBeNull();
+  });
+});
+
 describe("processStripeEvent", () => {
   test("checkout.session.completed upserts from the fetched subscription", async () => {
     const db = new FakeDb();
@@ -138,6 +192,25 @@ describe("processStripeEvent", () => {
     expect(res.handled).toBe(true);
     expect(db.rows["biz_1"].status).toBe("active");
     expect(db.rows["biz_1"].plan).toBe("growth");
+  });
+
+  test("customer.subscription.deleted upserts the item-level period end", async () => {
+    const db = new FakeDb();
+    db.rows["biz_1"] = { business_id: "biz_1", status: "active" };
+    const deleted = sampleSub({
+      status: "canceled",
+      current_period_start: undefined,
+      current_period_end: undefined,
+      items: { data: [{ price: { id: PRICE_IDS.growth }, current_period_start: Math.floor(NOW / 1000), current_period_end: Math.floor((NOW + 10 * DAY) / 1000) }] },
+    });
+    const res = await processStripeEvent(
+      db,
+      event("evt_19", "customer.subscription.deleted", { ...(deleted as unknown as Record<string, unknown>) }),
+      { priceIds: PRICE_IDS, fetchSubscription: async () => null, nowMs: NOW },
+    );
+    expect(res.handled).toBe(true);
+    expect(db.rows["biz_1"].status).toBe("canceled");
+    expect(db.rows["biz_1"].current_period_end).toBe(new Date(NOW + 10 * DAY).toISOString());
   });
 
   test("invoice.payment_failed sets grace_until to now + 7 days", async () => {
